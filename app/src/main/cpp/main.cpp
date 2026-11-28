@@ -1,6 +1,10 @@
 #include <android/log.h>
 #include <sys/system_properties.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
+#include <errno.h>
+#include <cstring>
 #include <vector>
 #include <string>
 #include <algorithm>
@@ -11,7 +15,7 @@
 #include "zygisk.hpp"
 #include "json/single_include/nlohmann/json.hpp"
 #include "dobby.h"
-#include "SelfRemap.h"
+// #include "SelfRemap.h"
 
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, "TFIX/Native", __VA_ARGS__)
 
@@ -35,18 +39,116 @@ typedef void (*T_Callback)(void *, const char *, const char *, uint32_t);
 
 static std::map<void *, T_Callback> callbacks;
 
+namespace {
+
+template <size_t N>
+struct ObfStr {
+    char data[N];
+    constexpr ObfStr(const char (&str)[N], char key = 0x5A) : data{} {
+        for (size_t i = 0; i < N; ++i) {
+            data[i] = static_cast<char>(str[i] ^ key);
+        }
+    }
+    std::string decode(char key = 0x5A) const {
+        std::string out(N > 0 ? N - 1 : 0, '\0');
+        for (size_t i = 0; i < out.size(); ++i) {
+            out[i] = static_cast<char>(data[i] ^ key);
+        }
+        return out;
+    }
+};
+
+constexpr ObfStr<10> kBlockedPath{"/data/adb"};
+
+bool isBlockedPath(const char *path) {
+    if (!path) return false;
+    const std::string blocked = kBlockedPath.decode();
+    return std::strstr(path, blocked.c_str()) != nullptr;
+}
+
+int (*orig_openat)(int dirfd, const char *pathname, int flags, mode_t mode) = nullptr;
+int fake_openat(int dirfd, const char *pathname, int flags, mode_t mode) {
+    if (isBlockedPath(pathname)) {
+        if (verboseLogs > 0) LOGD("Blocked openat: %s", pathname);
+        errno = ENOENT;
+        return -1;
+    }
+    if (!orig_openat) {
+        errno = ENOENT;
+        return -1;
+    }
+    return orig_openat(dirfd, pathname, flags, mode);
+}
+
+int (*orig_faccessat)(int dirfd, const char *pathname, int mode, int flags) = nullptr;
+int fake_faccessat(int dirfd, const char *pathname, int mode, int flags) {
+    if (isBlockedPath(pathname)) {
+        if (verboseLogs > 0) LOGD("Blocked faccessat: %s", pathname);
+        errno = ENOENT;
+        return -1;
+    }
+    if (!orig_faccessat) {
+        errno = ENOENT;
+        return -1;
+    }
+    return orig_faccessat(dirfd, pathname, mode, flags);
+}
+
+int (*orig_fstatat)(int dirfd, const char *pathname, struct stat *statbuf, int flags) = nullptr;
+int fake_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
+    if (isBlockedPath(pathname)) {
+        if (verboseLogs > 0) LOGD("Blocked fstatat: %s", pathname);
+        errno = ENOENT;
+        return -1;
+    }
+    if (!orig_fstatat) {
+        errno = ENOENT;
+        return -1;
+    }
+    return orig_fstatat(dirfd, pathname, statbuf, flags);
+}
+
+void doPathHideHook() {
+    void *sym_openat = DobbySymbolResolver(nullptr, "openat");
+    if (sym_openat) {
+        if (DobbyHook(sym_openat, reinterpret_cast<dobby_dummy_func_t>(fake_openat),
+                      reinterpret_cast<dobby_dummy_func_t *>(&orig_openat)) == 0) {
+            LOGD("Hooked openat at %p", sym_openat);
+        }
+    }
+
+    void *sym_faccessat = DobbySymbolResolver(nullptr, "faccessat");
+    if (sym_faccessat) {
+        if (DobbyHook(sym_faccessat, reinterpret_cast<dobby_dummy_func_t>(fake_faccessat),
+                        reinterpret_cast<dobby_dummy_func_t *>(&orig_faccessat)) == 0) {
+            LOGD("Hooked faccessat at %p", sym_faccessat);
+        }
+    }
+
+    void *sym_fstatat = DobbySymbolResolver(nullptr, "fstatat");
+    if (!sym_fstatat) {
+        sym_fstatat = DobbySymbolResolver(nullptr, "fstatat64");
+    }
+    if (sym_fstatat) {
+        if (DobbyHook(sym_fstatat, reinterpret_cast<dobby_dummy_func_t>(fake_fstatat),
+                      reinterpret_cast<dobby_dummy_func_t *>(&orig_fstatat)) == 0) {
+            LOGD("Hooked fstatat at %p", sym_fstatat);
+        }
+    }
+}
+
+} // namespace
+
 static void modify_callback(void *cookie, const char *name, const char *value, uint32_t serial) {
     if (cookie == nullptr || name == nullptr || value == nullptr || !callbacks.contains(cookie)) return;
 
     const char *oldValue = value;
-	
+
     std::string prop(name);
 
     if (jsonProps.count(prop)) {
-        // Exact property match
         value = jsonProps[prop].c_str();
     } else {
-        // Leading * wildcard property match
         for (const auto &p: jsonProps) {
             if (p.first.starts_with("*") && prop.ends_with(p.first.substr(1))) {
                 value = p.second.c_str();
@@ -110,7 +212,7 @@ static void setFieldNative(JNIEnv *env, jclass /* clazz_EntryPoint */, jclass ta
         jmethodID booleanValue = env->GetMethodID(boolClass, "booleanValue", "()Z");
         jboolean val = env->CallBooleanMethod(valueObj, booleanValue);
         env->SetStaticBooleanField(targetClass, fieldID, val);
-	} else if (strcmp(typeName, "[Ljava.lang.String;") == 0) {
+    } else if (strcmp(typeName, "[Ljava.lang.String;") == 0) {
         env->SetStaticObjectField(targetClass, fieldID, valueObj);
     }
 
@@ -126,11 +228,10 @@ public:
 
     void preAppSpecialize(zygisk::AppSpecializeArgs *args) override {
         bool shouldSpoof = false;
-		
+
         auto rawProcess = env->GetStringUTFChars(args->nice_name, nullptr);
         auto rawDir = env->GetStringUTFChars(args->app_data_dir, nullptr);
-        
-        // Prevent crash on apps with no data dir
+
         if (rawDir == nullptr) {
             env->ReleaseStringUTFChars(args->nice_name, rawProcess);
             api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
@@ -141,16 +242,14 @@ public:
         std::string_view process(rawProcess);
 
         long dexSize = 0, jsonSize = 0, targetSize = 0;
-		
+
         int fd = api->connectCompanion();
 
-        // Send package name to companion
         std::string processStr(process);
         long processSize = processStr.size();
         write(fd, &processSize, sizeof(long));
         write(fd, processStr.data(), processSize);
-        
-        // Read file sizes from companion
+
         read(fd, &dexSize, sizeof(long));
         read(fd, &jsonSize, sizeof(long));
         read(fd, &targetSize, sizeof(long));
@@ -170,7 +269,7 @@ public:
 
         targetVector.resize(targetSize);
         read(fd, targetVector.data(), targetSize);
-        
+
         close(fd);
 
         parseTargetVector();
@@ -186,15 +285,12 @@ public:
             api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
-        
-        // We are in TargetPackage now, force unmount
+
         api->setOption(zygisk::FORCE_DENYLIST_UNMOUNT);
-        
-        // START: Prop-to-JSON Conversion Logic
+
         std::string configString(jsonVector.cbegin(), jsonVector.cend());
         jsonVector.clear();
 
-        // Check if the file content is NOT valid JSON
         if (!nlohmann::json::accept(configString, true)) {
             LOGD("Converting config from prop format to JSON format");
 
@@ -223,7 +319,6 @@ public:
                     size_t lastPos = value.find_last_not_of(" ");
                     if (lastPos != std::string::npos) value.resize(lastPos + 1);
                 }
-                // Include all name=value pairs, even if value is empty (used as "delete"/clear command)
                 if (!name.empty()) {
                     jsonString += "\n\"" + name + "\": \"" + value + "\",";
                 }
@@ -231,12 +326,11 @@ public:
             if (jsonString.back() == ',') jsonString.pop_back();
             jsonString += "\n}\n";
 
-            configString = jsonString; // Update the string to the converted JSON
+            configString = jsonString;
         }
-        // END: Prop-to-JSON Conversion Logic
 
         json = nlohmann::json::parse(configString, nullptr, false, true);
-        configString.clear(); // Clear temporary string
+        configString.clear();
     }
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs *args) override {
@@ -244,6 +338,7 @@ public:
 
         readJson();
 
+        doPathHideHook();
         if (spoofProps > 0) doHook();
         if (spoofBuild + spoofProvider + spoofSignature > 0) inject();
 
@@ -252,7 +347,7 @@ public:
         targetVector.clear();
         targetPackages.clear();
 
-        // Teste: desativado temporariamente para verificar o SIGSEGV em 0xf7644000
+        // Desativado: causava SIGSEGV em 0xf7644000 no processo de 32 bits
         // SelfRemap::RemapByFilter("/data/adb/modules", "targetedfix");
     }
 
@@ -268,7 +363,7 @@ private:
     std::vector<char> targetVector;
     nlohmann::json json;
     std::string pkgName;
-	std::vector<std::string> targetPackages;
+    std::vector<std::string> targetPackages;
 
     void parseTargetVector() {
         if (targetVector.empty()) return;
@@ -277,7 +372,6 @@ private:
         size_t totalSize = targetVector.size();
 
         for (size_t i = 0; i <= totalSize; ++i) {
-            // Detect newline or end of vector
             if (i == totalSize || targetVector[i] == '\n') {
                 processLineFromVector(start, i);
                 start = i + 1;
@@ -288,18 +382,14 @@ private:
     void processLineFromVector(size_t lineStart, size_t lineEnd) {
         size_t start = lineStart;
 
-        // 1. Skip leading whitespace and explicit \r
         while (start < lineEnd && (std::isspace((unsigned char)targetVector[start]) || targetVector[start] == '\r')) {
             start++;
         }
 
-        // Empty or comment line
         if (start >= lineEnd || targetVector[start] == '#') return;
 
         size_t end = lineEnd;
 
-        // 2. Explicitly skip trailing whitespace and \r
-        // This is the most important part for CRLF files
         while (end > start && (std::isspace((unsigned char)targetVector[end - 1]) || targetVector[end - 1] == '\r')) {
             end--;
         }
@@ -308,7 +398,7 @@ private:
             targetPackages.emplace_back(targetVector.data() + start, end - start);
         }
     }
-    
+
     bool isTargetPackage(std::string_view process) {
         std::string processStr(process);
         for (const auto &pkg : targetPackages) {
@@ -321,8 +411,7 @@ private:
 
     void readJson() {
         LOGD("JSON contains %d keys!", static_cast<int>(json.size()));
-        
-        // Verbose logging level
+
         if (json.contains("verboseLogs")) {
             if (!json["verboseLogs"].is_null() && json["verboseLogs"].is_string() && json["verboseLogs"] != "") {
                 verboseLogs = stoi(json["verboseLogs"].get<std::string>());
@@ -332,8 +421,7 @@ private:
             }
             json.erase("verboseLogs");
         }
-        
-        // Advanced spoofing settings
+
         if (json.contains("spoofBuild")) {
             if (!json["spoofBuild"].is_null() && json["spoofBuild"].is_string() && json["spoofBuild"] != "") {
                 spoofBuild = stoi(json["spoofBuild"].get<std::string>());
@@ -375,16 +463,12 @@ private:
         for (auto &jsonList: json.items()) {
             if (verboseLogs > 1) LOGD("Parsing %s", jsonList.key().c_str());
             if (jsonList.key().find_first_of("*.") != std::string::npos) {
-                // Name contains . or * (wildcard) so assume real property name
                 if (!jsonList.value().is_null() && jsonList.value().is_string()) {
-                    // LOGIC: Check for empty string to signal clear/delete command
                     if (jsonList.value() == "") {
                         if (verboseLogs > 0) LOGD("Adding '%s' to properties list as clear command (value: \"\")", jsonList.key().c_str());
-                        // Store the empty string as the clear marker
                         jsonProps[jsonList.key()] = "";
                     } else {
                         if (verboseLogs > 0) LOGD("Adding '%s' to properties list", jsonList.key().c_str());
-                        // Store the new value
                         jsonProps[jsonList.key()] = jsonList.value();
                     }
                 } else {
@@ -393,7 +477,6 @@ private:
                 eraseKeys.push_back(jsonList.key());
             }
         }
-        // Remove properties from parsed JSON
         for (auto key: eraseKeys) {
             if (json.contains(key)) json.erase(key);
         }
@@ -414,14 +497,14 @@ private:
         auto dexCl = env->NewObject(dexClClass, dexClInit, buffer, systemClassLoader);
 
         LOGD("JNI %s: Loading module class", niceName);
-        auto loadClass = env->GetMethodID(clClass, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");        
+        auto loadClass = env->GetMethodID(clClass, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
         const char* className = "es.chiteroman.playintegrityfix.EntryPoint";
         auto entryClassName = env->NewStringUTF(className);
         auto entryClassObj = env->CallObjectMethod(dexCl, loadClass, entryClassName);
-		
+
         auto entryClass = (jclass) entryClassObj;
-		
-		JNINativeMethod methods[] = {
+
+        JNINativeMethod methods[] = {
             {"setFieldNative", "(Ljava/lang/Class;Ljava/lang/reflect/Field;Ljava/lang/String;Ljava/lang/Object;)V", (void*) setFieldNative}
         };
         env->RegisterNatives(entryClass, methods, 1);
@@ -434,7 +517,7 @@ private:
         LOGD("JNI %s: Calling EntryPoint.init", niceName);
         auto entryInit = env->GetStaticMethodID(entryClass, "init", "(IIII)V");
         env->CallStaticVoidMethod(entryClass, entryInit, verboseLogs, spoofBuild, spoofProvider, spoofSignature);
-		
+
         env->DeleteLocalRef(javaStr);
         env->DeleteLocalRef(clClass);
         env->DeleteLocalRef(dexClClass);
@@ -449,49 +532,42 @@ private:
 static void companion(int fd) {
     long dexSize = 0, jsonSize = 0, targetSize = 0;
     std::vector<char> dexVector, jsonVector, targetVector;
-    
-    // Receive package name to enable per-app JSON
+
     std::string processName;
     long processSize = 0;
     read(fd, &processSize, sizeof(long));
     processName.resize(processSize);
     read(fd, processName.data(), processSize);
 
-    // Replace ':' with '.' for subprocess filename consistency
     std::replace(processName.begin(), processName.end(), ':', '.');
 
-    // --- File Reading Logic ---
     FILE *dex = fopen(DEX_FILE_PATH, "rb");
-	
+
     if (dex) {
         fseek(dex, 0, SEEK_END);
         dexSize = ftell(dex);
         fseek(dex, 0, SEEK_SET);
-		
+
         dexVector.resize(dexSize);
         fread(dexVector.data(), 1, dexSize, dex);
-		
+
         fclose(dex);
     }
 
     FILE *json = nullptr;
-    
-    // 1. Try per-app .prop file (e.g., com.example.app.prop)
+
     std::string customPropPath = "/data/adb/modules/targetedfix/config/" + processName + ".prop";
     json = fopen(customPropPath.c_str(), "r");
 
-    // 2. Fallback to per-app .json file (e.g., com.example.app.json)
     if (!json) {
         std::string customJsonPath = "/data/adb/modules/targetedfix/config/" + processName + ".json";
         json = fopen(customJsonPath.c_str(), "r");
     }
 
-    // 3. Fallback to standard fix.prop file
     if (!json) {
         json = fopen(PROP_FILE_PATH, "r");
     }
-    
-    // 4. Fallback to standard fix.json file
+
     if (!json) {
         json = fopen(JSON_FILE_PATH, "r");
     }
@@ -500,10 +576,10 @@ static void companion(int fd) {
         fseek(json, 0, SEEK_END);
         jsonSize = ftell(json);
         fseek(json, 0, SEEK_SET);
-		
+
         jsonVector.resize(jsonSize);
         fread(jsonVector.data(), 1, jsonSize, json);
-		
+
         fclose(json);
     }
 
@@ -512,10 +588,10 @@ static void companion(int fd) {
         fseek(target, 0, SEEK_END);
         targetSize = ftell(target);
         fseek(target, 0, SEEK_SET);
-		
+
         targetVector.resize(targetSize);
         fread(targetVector.data(), 1, targetSize, target);
-		
+
         fclose(target);
     }
 
