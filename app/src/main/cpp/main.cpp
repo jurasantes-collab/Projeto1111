@@ -79,12 +79,57 @@ int fake_openat(int dirfd, const char *pathname, int flags, mode_t mode) {
     return orig_openat(dirfd, pathname, flags, mode);
 }
 
+int (*orig_faccessat)(int dirfd, const char *pathname, int mode, int flags) = nullptr;
+int fake_faccessat(int dirfd, const char *pathname, int mode, int flags) {
+    if (isBlockedPath(pathname)) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (!orig_faccessat) {
+        errno = ENOENT;
+        return -1;
+    }
+    return orig_faccessat(dirfd, pathname, mode, flags);
+}
+
+int (*orig_fstatat)(int dirfd, const char *pathname, struct stat *statbuf, int flags) = nullptr;
+int fake_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
+    if (isBlockedPath(pathname)) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (!orig_fstatat) {
+        errno = ENOENT;
+        return -1;
+    }
+    return orig_fstatat(dirfd, pathname, statbuf, flags);
+}
+
 void doPathHideHook() {
     void *sym_openat = DobbySymbolResolver(nullptr, "openat");
     if (sym_openat) {
         if (DobbyHook(sym_openat, reinterpret_cast<dobby_dummy_func_t>(fake_openat),
                       reinterpret_cast<dobby_dummy_func_t *>(&orig_openat)) == 0) {
             LOGD("Hooked openat at %p", sym_openat);
+        }
+    }
+
+    void *sym_faccessat = DobbySymbolResolver(nullptr, "faccessat");
+    if (sym_faccessat) {
+        if (DobbyHook(sym_faccessat, reinterpret_cast<dobby_dummy_func_t>(fake_faccessat),
+                      reinterpret_cast<dobby_dummy_func_t *>(&orig_faccessat)) == 0) {
+            LOGD("Hooked faccessat at %p", sym_faccessat);
+        }
+    }
+
+    void *sym_fstatat = DobbySymbolResolver(nullptr, "fstatat");
+    if (!sym_fstatat) {
+        sym_fstatat = DobbySymbolResolver(nullptr, "fstatat64");
+    }
+    if (sym_fstatat) {
+        if (DobbyHook(sym_fstatat, reinterpret_cast<dobby_dummy_func_t>(fake_fstatat),
+                      reinterpret_cast<dobby_dummy_func_t *>(&orig_fstatat)) == 0) {
+            LOGD("Hooked fstatat at %p", sym_fstatat);
         }
     }
 }
@@ -299,7 +344,8 @@ public:
         targetVector.clear();
         targetPackages.clear();
 
-        // SelfRemap::RemapByFilter("/data/adb/modules", "targetedfix"); // desativado
+        // Mantido desativado: causava SIGSEGV em 0xf7644000 no processo de 32 bits
+        // SelfRemap::RemapByFilter("/data/adb/modules", "targetedfix");
     }
 
     void preServerSpecialize(zygisk::ServerSpecializeArgs *args) override {
