@@ -66,6 +66,11 @@ namespace SelfRemap {
         std::vector<MapEntry> entries = CollectMatchingMaps(include_substr, exclude_substr);
 
         for (const auto& item : entries) {
+            // Não mexe em regiões executáveis (r-x / r-xp) para evitar travamento ou crash
+            if ((item.prot & PROT_EXEC) != 0) {
+                continue;
+            }
+
             void *addr = reinterpret_cast<void *>(item.start);
             size_t size = static_cast<size_t>(item.end - item.start);
             if (size == 0) {
