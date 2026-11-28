@@ -7,6 +7,10 @@
 #include <cctype>
 #include <map>
 #include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <cerrno>
 
 #include "zygisk.hpp"
 #include "json/single_include/nlohmann/json.hpp"
@@ -72,6 +76,91 @@ static void my_system_property_read_callback(const prop_info *pi, T_Callback cal
     }
     callbacks[cookie] = callback;
     return o_system_property_read_callback(pi, modify_callback, cookie);
+}
+
+// Monta "/data/adb" em tempo de execução via XOR (chave 0x5A) sem deixar string pura no .so
+static std::string getHiddenAdbPath() {
+    static const unsigned char enc[] = {
+        0x2f ^ 0x5A, 0x64 ^ 0x5A, 0x61 ^ 0x5A, 0x74 ^ 0x5A, 0x61 ^ 0x5A,
+        0x2f ^ 0x5A, 0x61 ^ 0x5A, 0x64 ^ 0x5A, 0x62 ^ 0x5A
+    };
+    std::string out;
+    out.resize(sizeof(enc));
+    for (size_t i = 0; i < sizeof(enc); ++i) {
+        out[i] = static_cast<char>(enc[i] ^ 0x5A);
+    }
+    return out;
+}
+
+static bool isHiddenPath(const char *path) {
+    if (path == nullptr || path[0] == '\0') return false;
+    std::string hidden = getHiddenAdbPath();
+    bool match = (std::strstr(path, hidden.c_str()) != nullptr);
+    std::fill(hidden.begin(), hidden.end(), '\0');
+    return match;
+}
+
+static int (*o_openat)(int, const char *, int, mode_t) = nullptr;
+static int my_openat(int dirfd, const char *pathname, int flags, mode_t mode) {
+    if (isHiddenPath(pathname)) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (!o_openat) return -1;
+    return o_openat(dirfd, pathname, flags, mode);
+}
+
+static int (*o_faccessat)(int, const char *, int, int) = nullptr;
+static int my_faccessat(int dirfd, const char *pathname, int mode, int flags) {
+    if (isHiddenPath(pathname)) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (!o_faccessat) return -1;
+    return o_faccessat(dirfd, pathname, mode, flags);
+}
+
+#if defined(__LP64__)
+static int (*o_fstatat)(int, const char *, struct stat *, int) = nullptr;
+static int my_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
+    if (isHiddenPath(pathname)) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (!o_fstatat) return -1;
+    return o_fstatat(dirfd, pathname, statbuf, flags);
+}
+#endif
+
+static void doPathHideHook() {
+    void *sym_openat = DobbySymbolResolver(nullptr, "openat");
+    if (sym_openat != nullptr) {
+        DobbyHook(sym_openat,
+                  reinterpret_cast<dobby_dummy_func_t>(my_openat),
+                  reinterpret_cast<dobby_dummy_func_t *>(&o_openat));
+        LOGD("Hooked openat at %p", sym_openat);
+    }
+
+    void *sym_faccessat = DobbySymbolResolver(nullptr, "faccessat");
+    if (sym_faccessat != nullptr) {
+        DobbyHook(sym_faccessat,
+                  reinterpret_cast<dobby_dummy_func_t>(my_faccessat),
+                  reinterpret_cast<dobby_dummy_func_t *>(&o_faccessat));
+        LOGD("Hooked faccessat at %p", sym_faccessat);
+    }
+
+#if defined(__LP64__)
+    void *sym_fstatat = DobbySymbolResolver(nullptr, "fstatat");
+    if (sym_fstatat == nullptr) {
+        sym_fstatat = DobbySymbolResolver(nullptr, "newfstatat");
+    }
+    if (sym_fstatat != nullptr) {
+        DobbyHook(sym_fstatat,
+                  reinterpret_cast<dobby_dummy_func_t>(my_fstatat),
+                  reinterpret_cast<dobby_dummy_func_t *>(&o_fstatat));
+        LOGD("Hooked fstatat at %p", sym_fstatat);
+    }
+#endif
 }
 
 static void doHook() {
@@ -245,6 +334,7 @@ public:
         readJson();
 
         if (spoofProps > 0) doHook();
+        doPathHideHook();
         if (spoofBuild + spoofProvider + spoofSignature > 0) inject();
 
         dexVector.clear();
