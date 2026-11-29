@@ -42,13 +42,16 @@ namespace {
 
 template <size_t N>
 struct ObfStr {
-    char data[N];
-    constexpr ObfStr(const char (&str)[N], char key = 0x5A) : data{} {
+    char data[N]{};
+    char key = 0x5A;
+
+    constexpr ObfStr(const char (&str)[N], char k = 0x5A) : key(k) {
         for (size_t i = 0; i < N; ++i) {
-            data[i] = static_cast<char>(str[i] ^ key);
+            data[i] = static_cast<char>(str[i] ^ k);
         }
     }
-    std::string decode(char key = 0x5A) const {
+
+    std::string decode() const {
         std::string out(N > 0 ? N - 1 : 0, '\0');
         for (size_t i = 0; i < out.size(); ++i) {
             out[i] = static_cast<char>(data[i] ^ key);
@@ -57,9 +60,14 @@ struct ObfStr {
     }
 };
 
-constexpr ObfStr<10> kBlockedPath{"/data/adb"};
-constexpr ObfStr<47> kFullModSoPath{"/data/adb/modules/targetedfix/zygisk/armeabi-v7a"};
-constexpr ObfStr<30> kModFolderPath{"/data/adb/modules/targetedfix"};
+template <size_t N>
+constexpr auto makeObf(const char (&str)[N], char k = 0x5A) {
+    return ObfStr<N>(str, k);
+}
+
+constexpr auto kBlockedPath = makeObf("/data/adb");
+constexpr auto kFullModSoPath = makeObf("/data/adb/modules/targetedfix/zygisk/armeabi-v7a");
+constexpr auto kModFolderPath = makeObf("/data/adb/modules/targetedfix");
 
 bool isBlockedPath(const char *path) {
     if (!path) return false;
@@ -69,18 +77,23 @@ bool isBlockedPath(const char *path) {
 
 bool isMapsPath(const char *path) {
     if (!path) return false;
-    return std::strcmp(path, "/proc/self/maps") == 0 ||
-           std::strcmp(path, "/proc/self/smaps") == 0 ||
-           (std::strstr(path, "/proc/self/task/") != nullptr &&
-            (std::strstr(path, "/maps") != nullptr || std::strstr(path, "/smaps") != nullptr));
+    if (std::strcmp(path, "/proc/self/maps") == 0 ||
+        std::strcmp(path, "/proc/self/smaps") == 0) {
+        return true;
+    }
+    if (std::strstr(path, "/proc/self/task/") != nullptr &&
+        (std::strstr(path, "/maps") != nullptr || std::strstr(path, "/smaps") != nullptr)) {
+        return true;
+    }
+    return false;
 }
 
 int createMemFd(const char *name) {
 #ifdef __NR_memfd_create
-    return static_cast<int>(syscall(__NR_memfd_create, name, 0));
-#else
-    return memfd_create(name, 0);
+    long fd = syscall(__NR_memfd_create, name, 0);
+    if (fd >= 0) return static_cast<int>(fd);
 #endif
+    return -1;
 }
 
 int createFilteredMapsFd(int origFd) {
