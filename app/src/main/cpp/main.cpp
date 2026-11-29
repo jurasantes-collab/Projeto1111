@@ -412,7 +412,8 @@ public:
 
         doPathHideHook();
         if (spoofProps > 0) doHook();
-        if (spoofBuild + spoofProvider + spoofSignature > 0) inject();
+        // Isolado temporariamente para testar se o SIGSEGV em 0xf7644000 vem do classes.dex
+        // if (spoofBuild + spoofProvider + spoofSignature > 0) inject();
 
         dexVector.clear();
         json.clear();
