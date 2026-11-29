@@ -1,6 +1,8 @@
 #include <android/log.h>
 #include <sys/system_properties.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
@@ -20,11 +22,8 @@
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, "TFIX/Native", __VA_ARGS__)
 
 #define DEX_FILE_PATH "/data/adb/modules/targetedfix/classes.dex"
-
 #define PROP_FILE_PATH "/data/adb/modules/targetedfix/config/fix.prop"
-
 #define JSON_FILE_PATH "/data/adb/modules/targetedfix/config/fix.json"
-
 #define TARGET_LIST_PATH "/data/adb/modules/targetedfix/config/target.txt"
 
 static int verboseLogs = 0;
@@ -59,11 +58,67 @@ struct ObfStr {
 };
 
 constexpr ObfStr<10> kBlockedPath{"/data/adb"};
+constexpr ObfStr<47> kFullModSoPath{"/data/adb/modules/targetedfix/zygisk/armeabi-v7a"};
+constexpr ObfStr<30> kModFolderPath{"/data/adb/modules/targetedfix"};
 
 bool isBlockedPath(const char *path) {
     if (!path) return false;
     const std::string blocked = kBlockedPath.decode();
     return std::strstr(path, blocked.c_str()) != nullptr;
+}
+
+bool isMapsPath(const char *path) {
+    if (!path) return false;
+    return std::strcmp(path, "/proc/self/maps") == 0 ||
+           std::strcmp(path, "/proc/self/smaps") == 0 ||
+           (std::strstr(path, "/proc/self/task/") != nullptr &&
+            (std::strstr(path, "/maps") != nullptr || std::strstr(path, "/smaps") != nullptr));
+}
+
+int createMemFd(const char *name) {
+#ifdef __NR_memfd_create
+    return static_cast<int>(syscall(__NR_memfd_create, name, 0));
+#else
+    return memfd_create(name, 0);
+#endif
+}
+
+int createFilteredMapsFd(int origFd) {
+    if (origFd < 0) return -1;
+
+    FILE *fp = fdopen(origFd, "r");
+    if (!fp) {
+        close(origFd);
+        return -1;
+    }
+
+    int memFd = createMemFd("jit-cache");
+    if (memFd < 0) {
+        fclose(fp);
+        return -1;
+    }
+
+    const std::string fullSo = kFullModSoPath.decode();
+    const std::string modFolder = kModFolderPath.decode();
+
+    char line[1024];
+    while (fgets(line, sizeof(line), fp) != nullptr) {
+        if (std::strstr(line, fullSo.c_str()) != nullptr ||
+            std::strstr(line, modFolder.c_str()) != nullptr) {
+            continue;
+        }
+        size_t len = std::strlen(line);
+        size_t written = 0;
+        while (written < len) {
+            ssize_t n = write(memFd, line + written, len - written);
+            if (n <= 0) break;
+            written += static_cast<size_t>(n);
+        }
+    }
+
+    fclose(fp);
+    lseek(memFd, 0, SEEK_SET);
+    return memFd;
 }
 
 int (*orig_openat)(int dirfd, const char *pathname, int flags, mode_t mode) = nullptr;
@@ -76,7 +131,14 @@ int fake_openat(int dirfd, const char *pathname, int flags, mode_t mode) {
         errno = ENOENT;
         return -1;
     }
-    return orig_openat(dirfd, pathname, flags, mode);
+    int fd = orig_openat(dirfd, pathname, flags, mode);
+    if (fd >= 0 && isMapsPath(pathname)) {
+        int filtered = createFilteredMapsFd(fd);
+        if (filtered >= 0) {
+            return filtered;
+        }
+    }
+    return fd;
 }
 
 int (*orig_faccessat)(int dirfd, const char *pathname, int mode, int flags) = nullptr;
@@ -344,7 +406,7 @@ public:
         targetVector.clear();
         targetPackages.clear();
 
-        // Mantido desativado: causava SIGSEGV em 0xf7644000 no processo de 32 bits
+        // Mantido desativado para evitar SIGSEGV (SEGV_ACCERR) em 0xf7644000
         // SelfRemap::RemapByFilter("/data/adb/modules", "targetedfix");
     }
 
