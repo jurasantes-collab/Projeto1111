@@ -358,8 +358,8 @@ int fake_statvfs64(const char *path, struct statvfs64 *buf) {
 
             buf->f_frsize = frsize;
             buf->f_bsize = frsize;
-            buf->f_blocks = static_cast<fsblkcnt64_t>(totalBytes / frsize);
-            buf->f_bfree = static_cast<fsblkcnt64_t>(freeBytes / frsize);
+            buf->f_blocks = static_cast<fsblkcnt_t>(totalBytes / frsize);
+            buf->f_bfree = static_cast<fsblkcnt_t>(freeBytes / frsize);
             buf->f_bavail = buf->f_bfree;
         }
     }
